@@ -82,7 +82,31 @@ try{
    assert(calls(first,provider==='tiktok'?'play':'playVideo').length===before,'Startup retries and late Ready must not replay a completed clip');
    root.unmount();document.body.dataset.testStatus='pass';document.querySelector('#result').textContent='PASS '+provider+': completed clip is not replayed by startup retries';
  }else{
- if(scenario.startsWith('late-duration')){
+ if(scenario.startsWith('error-')){
+   const issue=()=>[...document.querySelectorAll('button')].some(button=>button.textContent.trim()==='Retry video');
+   emit(first,'onError',provider==='youtube'?5:3);await sleep(50);
+   assert(issue(),'A failed player must offer explicit recovery');
+   for(const [type,value] of [['onStateChange',1],[provider==='tiktok'?'onCurrentTime':'infoDelivery',{currentTime:1.2,playerState:1}],[provider==='tiktok'?'onCurrentTime':'infoDelivery',{currentTime:2.4,playerState:1}]]){
+     window.dispatchEvent(new MessageEvent('message',{source:window,origin:provider==='tiktok'?'https://www.tiktok.com':'https://www.youtube.com',data:provider==='tiktok'?{type,value,'x-tiktok-player':true}:{event:type,info:value}}));
+   }
+   await sleep(50);assert(issue()&&transitionWrites===0,'A stale provider source cannot recover the active failure');
+   if(scenario==='error-ended'){
+     emit(first,'onStateChange',0);await sleep(50);
+     assert(transitionWrites===0&&issue(),'Error plus ENDED without recovery must retain request and error');
+   }
+   emit(first,'onStateChange',1);time(1.2);time(1.2);await sleep(50);
+   assert(transitionWrites===0&&issue(),'PLAYING and repeated timestamps alone cannot clear failure');
+   if(scenario==='error-safety'){
+     first.focus();emit(first,'onStateChange',2);time(2,2);time(3,2);await sleep(50);
+     assert(transitionWrites===0&&issue(),'Paused time reports must not recover or complete');
+     emit(first,'onStateChange',1);time(2.9);time(2.8);time(3);await sleep(50);
+     assert(transitionWrites===0&&issue(),'A rewind followed by a single boundary sample must not recover');
+     emit(first,'onStateChange',0);emit(first,'onStateChange',1);time(1.2);
+   }
+   time(2.4);await sleep(50);
+   assert(!issue()&&frame()===first,'Forward playback clears the stale error without remounting');
+   time(3);emit(first,'onStateChange',0);
+ }else if(scenario.startsWith('late-duration')){
    const timingEvent=provider==='tiktok'?'onCurrentTime':'infoDelivery';
    emit(first,timingEvent,{currentTime:2.75,playerState:1});
    emit(first,timingEvent,{currentTime:3,playerState:1});

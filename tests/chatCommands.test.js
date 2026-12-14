@@ -143,6 +143,23 @@ test('own waiting request gives no skip rights when nobody is playing', async ()
  assert.equal((await db.doc(prefix+'queue_videos/own').get()).get('status'),'queue');
 });
 
+test('idle moderator and broadcaster skip is silent, leaves waiting rows untouched, and is deduplicated', async () => {
+  for (const [login, badges] of [['random_mod', ['moderator']], ['2o3a', ['broadcaster']]]) {
+    const db = store();
+    const rows = [video('first', 'ordinary_viewer'), video('next', 'other', 'queue', 2)];
+    for (const row of rows) await db.doc(prefix + 'queue_videos/' + row.id).set(row);
+    const payload = { event: event('!skip', login, badges), messageId: 'idle-' + login };
+    const dependencies = { sendReply: async () => { throw Error('Idle skip must be silent'); } };
+    const result = await persistChatCommand(db, payload, dependencies);
+    assert.equal(result.changed, false);
+    for (const row of rows) assert.deepEqual((await db.doc(prefix + 'queue_videos/' + row.id).get()).data(), row);
+    assert.equal((await db.collection(prefix + 'queue_events').get()).size, 0);
+    await db.doc(prefix + 'queue_videos/current').set(video('current', 'other', 'playing'));
+    assert.equal((await persistChatCommand(db, payload, dependencies)).duplicate, true);
+    assert.equal((await db.doc(prefix + 'queue_videos/current').get()).get('status'), 'playing');
+  }
+});
+
 test('concurrent own-skip commands recheck ownership after the first queue transition', async () => {
  const db=store();await db.doc(prefix+'queue_videos/current').set(video('current','ordinary_viewer','playing'));
  await db.doc(prefix+'queue_videos/next').set(video('next','someone_else','queue',2));

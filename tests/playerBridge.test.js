@@ -209,3 +209,44 @@ test('missing or malformed times never create forward playback evidence', () => 
     assert.equal(tracker.observe({ currentTime: 3 }), false, String(currentTime));
   }
 });
+
+test('failure suppresses ENDED until fresh forward playback, then completes exactly once', () => {
+  for (const spuriousEnd of [false, true]) {
+    const tracker = createPlaybackCompletionTracker();
+    tracker.observe({ state: 1, currentTime: 1, duration: 3 });
+    tracker.fail();
+    if (spuriousEnd) assert.equal(tracker.observe({ state: 0 }), false);
+    assert.equal(tracker.completed, false);
+    tracker.observe({ state: 1, currentTime: 1.2 });
+    tracker.observe({ currentTime: 1.2 });
+    assert.equal(tracker.failed, true);
+    assert.equal(tracker.observe({ currentTime: 2.4 }), false);
+    assert.equal(tracker.failed, false);
+    assert.equal(tracker.observe({ currentTime: 3 }), true);
+    assert.equal(tracker.observe({ state: 0 }), false);
+  }
+});
+
+test('failure recovery rejects stale progress, paused or buffering seeks, rewinds and repeated errors', () => {
+  for (const observations of [
+    [{ currentTime: 2 }, { currentTime: 3 }],
+    [{ state: 1, currentTime: 2, paused: true }, { currentTime: 3, paused: true }],
+    [{ state: 1, currentTime: 2 }, { state: 3, currentTime: 3 }],
+    [{ state: 1, currentTime: 2.9 }, { currentTime: 2.8 }, { currentTime: 3 }],
+    [{ state: 1, currentTime: 3 }, { currentTime: 3 }],
+  ]) {
+    const tracker = createPlaybackCompletionTracker();
+    tracker.observe({ state: 1, currentTime: 1, duration: 3 });
+    tracker.fail();
+    for (const observation of observations) assert.equal(tracker.observe(observation), false);
+    assert.equal(tracker.failed, true);
+    assert.equal(tracker.observe({ state: 0 }), false);
+  }
+  const tracker = createPlaybackCompletionTracker();
+  tracker.observe({ state: 0 });
+  assert.equal(tracker.observe({ failed: true, state: 0 }), false, 'failure clears a rejected completion latch');
+  tracker.observe({ state: 1, currentTime: 1 });
+  tracker.fail();
+  tracker.observe({ state: 1, currentTime: 2 });
+  assert.equal(tracker.failed, true, 'a repeated error discards earlier recovery samples');
+});

@@ -1,4 +1,29 @@
-import { isValidMediaDuration } from './durationLookup.js';
+import { isValidMediaDuration, videoNeedsDurationLookup } from './durationLookup.js';
+import { parseMediaUrl } from './mediaUtils.js';
+
+export async function lookupDashboardMetadata(video, { request = fetch, probe = probeYouTubeDuration } = {}) {
+  let metadata = {}, failure;
+  try {
+    const response = await request('/api/media-metadata?url=' + encodeURIComponent(video.url), {
+      credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.timeout(9000),
+    });
+    const body = await response.json().catch(() => null);
+    if (!response.ok) throw new Error(body?.error || 'Metadata endpoint returned HTTP ' + response.status + '.');
+    if (body && typeof body === 'object') metadata = body;
+  } catch (error) {
+    failure = error;
+  }
+  if (video.platform === 'youtube' && video.status === 'queue' && videoNeedsDurationLookup(video) &&
+      !isValidMediaDuration(metadata.durationSec)) {
+    const videoId = parseMediaUrl(video.url)?.videoId || video.videoId;
+    const seconds = await probe(videoId);
+    if (isValidMediaDuration(seconds)) return { ...metadata, durationSec: seconds, durationProvider: 'youtube-cued-player' };
+    // Let the dashboard resume this lookup on visibilitychange, even after a server error.
+    if (typeof document !== 'undefined' && document.hidden) return metadata;
+  }
+  if (failure) throw failure;
+  return metadata;
+}
 
 // A cued, muted metadata player. Never sends play, changes the main player, or advances a queue.
 export function probeYouTubeDuration(videoId, { timeoutMs = 15000, signal } = {}) {

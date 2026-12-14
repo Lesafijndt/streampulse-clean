@@ -96,18 +96,34 @@ export function getPlaybackGeneration(video) {
 /** One completion per mounted request generation, based only on provider evidence. */
 export function createPlaybackCompletionTracker() {
   let completed = false;
+  let failed = false;
   let playing = false;
   let previousTime = null;
   let latestTime = null;
   let advanced = false;
   let providerDuration = null;
+  const fail = () => {
+    failed = true;
+    completed = false;
+    playing = false;
+    previousTime = latestTime = null;
+    advanced = false;
+  };
   return {
     get completed() { return completed; },
-    observe({ state, currentTime, duration, paused = false } = {}) {
+    get failed() { return failed; },
+    fail,
+    observe({ state, currentTime, duration, paused = false, failed: reportedFailure = false } = {}) {
+      if (reportedFailure && !failed) fail();
       if (completed) return false;
       // ENDED is authoritative even if PAUSED immediately preceded it, or the
       // listener attached too late to see PLAYING. A saved pause must not mask it.
-      if (state === 0) { completed = true; return true; }
+      if (state === 0) {
+        // An error's synthetic ENDED is not completion and must not latch it.
+        // Require fresh PLAYING and forward samples after any such event.
+        if (failed) { fail(); return false; }
+        completed = true; return true;
+      }
       if (Number.isFinite(state)) playing = state === 1;
       const time = typeof currentTime === 'number' ? currentTime : NaN;
       const reportedLength = typeof duration === 'number' ? duration : NaN;
@@ -130,10 +146,13 @@ export function createPlaybackCompletionTracker() {
           previousTime = time;
         }
       }
+      // A state change or a single seek cannot establish recovery. Only forward
+      // provider time while actively playing can dismiss a latched failure.
+      if (failed && advanced) failed = false;
       // Some embeds report the final media time without an ended notification.
       // Require actual forward progress at the boundary; never use elapsed wall
       // time, metadata duration, a paused seek, or a near-end rewind as completion.
-      const atEnd = playing && !paused && advanced && latestTime !== null && Number.isFinite(length) &&
+      const atEnd = !failed && playing && !paused && advanced && latestTime !== null && Number.isFinite(length) &&
         length > 0 && latestTime >= length;
       if (atEnd) completed = true;
       return atEnd;

@@ -116,13 +116,13 @@ import QueueToolbar from './components/QueueToolbar';
 import RecoveryHistory from './components/RecoveryHistory';
 import PlaybackFailure from './components/PlaybackFailure';
 import { queueDragScrollDirection } from './queueDragScroll.js';
-import { probeYouTubeDuration } from './providerDurationProbe.js';
+import { lookupDashboardMetadata } from './providerDurationProbe.js';
 import QueueVideoCard from './components/QueueVideoCard';
 import { createActivityEvent, mergeActivityEvents, normalizeActivityEvent } from './activityLog.js';
 import { createPlaybackCompletionTracker, getPlaybackGeneration, buildTikTokPlayerUrl, getVisibilityRestoreActions, postTikTokPlayerCommand, postYouTubePlayerCommand, shouldAutoUnmuteTikTok, shouldIgnoreTikTokStartupMute } from './playerBridge.js';
 import { parseChatNotification, requestLikeChatMessage, maySkipCurrentRequest } from './twitchChatEvents.js';
 import { sanitizePersonalPreferences } from './personalPreferences.js';
-import { MAX_MEDIA_DURATION_SECONDS, createDurationLookupOutcome, isValidMediaDuration, shouldRetryDurationLookup, videoNeedsDurationLookup } from './durationLookup.js';
+import { MAX_MEDIA_DURATION_SECONDS, createDurationLookupOutcome, isValidMediaDuration, persistentDurationRetries, shouldRetryDurationLookup, videoNeedsDurationLookup } from './durationLookup.js';
 import { buildMediaMetadataPatch, getMetadataLookupKey, videoNeedsMetadataLookup, videoNeedsClassificationLookup, videoNeedsTitleLookup } from './mediaMetadata.js';
 import { formatAbsoluteTimestamp, formatRelativeTimestamp } from './timeUtils.js';
 
@@ -430,7 +430,7 @@ function YediHubAppContent({ onDiagnosticAccess }) {
   const durationRefreshProcessedRef = useRef(0);
   const [durationLookupOutcomes, setDurationLookupOutcomes] = useState(() => {
     const saved = readStoredValue(roomStorageKey(channelRoom, 'duration-lookup-status'), {});
-    return saved && typeof saved === 'object' && !Array.isArray(saved) ? saved : {};
+    return persistentDurationRetries(saved);
   });
   // Analytics are private to the two approved staff accounts. Never load a room-wide analytics
   // cache from shared localStorage, including when users switch Twitch accounts.
@@ -1263,7 +1263,7 @@ function YediHubAppContent({ onDiagnosticAccess }) {
   };
 
   useEffect(() => {
-    writeStoredValue(roomStorageKey(channelRoom, 'duration-lookup-status'), durationLookupOutcomes);
+    writeStoredValue(roomStorageKey(channelRoom, 'duration-lookup-status'), persistentDurationRetries(durationLookupOutcomes));
   }, [durationLookupOutcomes, channelRoom]);
 
   const reportPlayerDuration = (videoId, rawDurationSeconds) => {
@@ -1310,6 +1310,14 @@ function YediHubAppContent({ onDiagnosticAccess }) {
 
   // Backfill queue/history items. Failed lookups get bounded automatic retries instead of
   // becoming permanently stuck; in-flight IDs are locked before state updates to prevent races.
+  useEffect(() => {
+    const resume = () => {
+      if (!document.hidden) setMetadataRetryTick((count) => count + 1);
+    };
+    document.addEventListener('visibilitychange', resume);
+    return () => document.removeEventListener('visibilitychange', resume);
+  }, []);
+
   const durationScanKey = videos.map((video) =>
     String(video.id) + ':' + String(video.platform || '') + ':' + String(video.url || '') + ':' +
     String(video.title || '') + ':' + getPlaybackGeneration(video) + ':' + String(video.durationSource || '') + ':' + String(video.durationSec || '') + ':' + String(video.duration || '') + ':' + String(video.classificationMetadata?.version || '')
@@ -1324,7 +1332,9 @@ function YediHubAppContent({ onDiagnosticAccess }) {
     const candidates = videosRef.current.filter((video) => {
       const id = String(video?.id || '');
       if (!id || durationEnrichmentInFlightRef.current.has(id) || !(videoNeedsMetadataLookup(video) || videoNeedsClassificationLookup(video))) return false;
-      return shouldRetryDurationLookup(durationLookupOutcomes[getMetadataLookupKey(video)], Date.now(), forceRetry);
+      const outcome = durationLookupOutcomes[getMetadataLookupKey(video)];
+      if (outcome?.status === 'deferred') return !document.hidden;
+      return shouldRetryDurationLookup(outcome, Date.now(), forceRetry);
     }).sort((a, b) => (['playing', 'queue'].indexOf(a.status) < 0 ? 2 : ['playing', 'queue'].indexOf(a.status)) - (['playing', 'queue'].indexOf(b.status) < 0 ? 2 : ['playing', 'queue'].indexOf(b.status)) || Number(a.queueOrder ?? a.timestamp ?? 0) - Number(b.queueOrder ?? b.timestamp ?? 0)).slice(0, 160);
     if (!candidates.length) return undefined;
 
@@ -1349,27 +1359,9 @@ function YediHubAppContent({ onDiagnosticAccess }) {
           const platform = String(video.platform || 'external').toLowerCase();
           const lookupKey = getMetadataLookupKey(video);
           try {
-            const response = await fetch('/api/media-metadata?url=' + encodeURIComponent(video.url), {
-              credentials: 'same-origin',
-              cache: 'no-store',
-              signal: AbortSignal.timeout(9000)
-            });
-            const metadata = await response.json().catch(() => ({}));
-            if (!response.ok) {
-              setDurationLookupOutcomes((prev) => ({
-                ...prev,
-                [lookupKey]: createDurationLookupOutcome({
-                  status: 'error', platform, previous: previousOutcomes.get(id),
-                  reason: metadata?.error || ('Metadata endpoint returned HTTP ' + response.status + '.'),
-                  at: Date.now(),
-                })
-              }));
-              return;
-            }
-            if (video.platform === 'youtube' && video.status === 'queue' && videoNeedsDurationLookup(video) && !isValidMediaDuration(metadata?.durationSec)) {
-              const seconds = await probeYouTubeDuration(video.videoId);
-              if (seconds) Object.assign(metadata || {}, { durationSec: seconds, durationProvider: 'youtube-cued-player' });
-            }
+            const metadata = await lookupDashboardMetadata(video);
+            const deferred = document.hidden && platform === 'youtube' && video.status === 'queue' &&
+              videoNeedsDurationLookup(video) && !isValidMediaDuration(metadata.durationSec);
             const patch = await syncEnrichedMetadata(video, metadata);
             const current = videosRef.current.find((item) => String(item.id) === id);
             if (!current || getPlaybackGeneration(video) !== getPlaybackGeneration(current) || video.url !== current.url) return;
@@ -1380,7 +1372,7 @@ function YediHubAppContent({ onDiagnosticAccess }) {
             setDurationLookupOutcomes((prev) => ({
               ...prev,
               [lookupKey]: createDurationLookupOutcome({
-                status: complete ? 'found' : 'unavailable', platform, previous: previousOutcomes.get(id),
+                status: complete ? 'found' : deferred ? 'deferred' : 'unavailable', platform, previous: previousOutcomes.get(id),
                 reason: videoNeedsTitleLookup({ ...current, ...patch }) ? 'The provider did not return a usable title.' : (metadata?.durationReason || 'The provider did not return a valid duration.'),
                 provider: metadata?.durationProvider || '', at: Date.now(),
               })
@@ -1432,7 +1424,7 @@ function YediHubAppContent({ onDiagnosticAccess }) {
     const delay = Math.max(1000, Math.min(2_147_000_000, retryTimes[0] - Date.now()));
     const timer = window.setTimeout(() => setMetadataRetryTick((count) => count + 1), delay);
     return () => window.clearTimeout(timer);
-  }, [durationLookupOutcomes, durationScanKey]);
+  }, [durationLookupOutcomes, durationScanKey, metadataRetryTick]);
 
   useEffect(() => {
     const timer = window.setInterval(() => setStatsNow(Date.now()), 60_000);
@@ -2436,7 +2428,7 @@ function YediHubAppContent({ onDiagnosticAccess }) {
           sendTwitchChatReply('!promote [#] [points] (50 points per position of priority; anyone can contribute). !unpromote [#] refunds your contributions before playback. !bigcock [#] upvote (not your own; one vote/video). !skip your own playing request. Mods: !skip any video, !volume up/down/0-100, !mute, !unmute.');
         } else if (['!position', '!when', '!myqueue', '!queueposition'].includes(lowerText)) {
           handleQueuePositionRef.current?.(voterLogin || usernameKey);
-        } else if (lowerText === '!skip' && maySkipCurrentRequest(incoming, currentVideoRef.current)) {
+        } else if (lowerText === '!skip' && currentVideoRef.current?.status === 'playing' && maySkipCurrentRequest(incoming, currentVideoRef.current)) {
           handleSkipNextRef.current?.();
         } else if (volumeCommand && isStaffRole(role)) {
           handleVolumeCommandRef.current?.(volumeCommand, role);
@@ -3106,6 +3098,17 @@ function YediHubAppContent({ onDiagnosticAccess }) {
     else recordActivity('playback_completed', playing, { source: 'player-ended' });
   };
 
+  const observePlayerCompletion = (tracker, video, observation) => {
+    const generation = getPlaybackGeneration(video);
+    const failed = failedPlaybackRef.current === generation;
+    const ended = tracker.observe({ ...observation, failed });
+    if (failed && !tracker.failed && getPlaybackGeneration(currentVideoRef.current) === generation) {
+      failedPlaybackRef.current = '';
+      setPlayerIssue(issue => issue?.generation === generation ? null : issue);
+    }
+    if (ended) handleMediaEndedRef.current?.(video.id);
+  };
+
   const togglePlaybackFromKeyboard = () => {
     const video = currentVideoRef.current || currentVideo;
     if (!video) return;
@@ -3349,10 +3352,8 @@ function YediHubAppContent({ onDiagnosticAccess }) {
         }
         if (stateFromEvent === 1 && !suppressUnexpectedResume) { hasStarted = true; setYouTubeAutoplayBlocked(false); }
       }
-      if (completion.observe({ state: stateFromEvent, currentTime: info?.currentTime,
-        duration: info?.duration, paused: getPlaybackIntentForVideo(video.id).paused })) {
-        handleMediaEndedRef.current?.(video.id);
-      }
+      observePlayerCompletion(completion, video, { state: stateFromEvent, currentTime: info?.currentTime,
+        duration: info?.duration, paused: getPlaybackIntentForVideo(video.id).paused });
       if (payload.event === 'onError') {
         console.warn('YouTube embed reported playback error:', payload.info);
         if (currentVideoRef.current?.id === video.id) {
@@ -3361,6 +3362,7 @@ function YediHubAppContent({ onDiagnosticAccess }) {
             errorRetryTimers.push(window.setTimeout(() => { if (!cancelled && getPlaybackGeneration(currentVideoRef.current) === getPlaybackGeneration(video)) setPlayerReload(value => value + 1); }, 500));
             return;
           }
+          completion.fail();
           reportPlayerIssue({ generation: getPlaybackGeneration(video), message: playbackFailureMessage('youtube', payload.info), code: String(payload.info) });
         }
       }
@@ -3536,9 +3538,7 @@ function YediHubAppContent({ onDiagnosticAccess }) {
         if (knownTime !== undefined && knownDuration > 0) {
           updatePlaybackProgress(Math.min(100, Math.max(0, (knownTime / knownDuration) * 100)));
         }
-        if (completion.observe({ currentTime, duration, paused: getPlaybackIntentForVideo(video.id, 'tiktok').paused })) {
-          handleMediaEndedRef.current?.(video.id);
-        }
+        observePlayerCompletion(completion, video, { currentTime, duration, paused: getPlaybackIntentForVideo(video.id, 'tiktok').paused });
       } else if (data.type === 'onStateChange') {
         // TikTok states are numbers; null/false/empty strings are not ENDED (0).
         const state = data.value;
@@ -3569,9 +3569,7 @@ function YediHubAppContent({ onDiagnosticAccess }) {
         if (state === 1 && !suppressUnexpectedResume && !startupAudioConfirmed) {
           requestStartupUnmute();
         }
-        if (completion.observe({ state, paused: getPlaybackIntentForVideo(video.id, 'tiktok').paused })) {
-          handleMediaEndedRef.current?.(video.id);
-        }
+        observePlayerCompletion(completion, video, { state, paused: getPlaybackIntentForVideo(video.id, 'tiktok').paused });
       } else if (data.type === 'onPlayerError' || data.type === 'onError') {
         const errorType = data.value?.errorType || (data.type === 'onError' ? ({ 2: 'SERVER_ERROR', 3: 'PLAYBACK_ERROR', 4: 'INVALID_VIDEO' }[Number(data.value)]) : ({ 1001: 'INVALID_VIDEO', 2001: 'SERVER_ERROR', 3001: 'PLAYBACK_ERROR', 3002: 'AUTOPLAY_ERROR' }[Number(data.value?.errorCode)])) || 'playback error';
         if (String(errorType) === 'AUTOPLAY_ERROR') {
@@ -3579,6 +3577,7 @@ function YediHubAppContent({ onDiagnosticAccess }) {
         } else {
           if (['SERVER_ERROR', 'PLAYBACK_ERROR'].includes(String(errorType)) && recoverStartup()) return;
           setTikTokPlayerState({ requestId: video.id, status: 'error' });
+          completion.fail();
           reportPlayerIssue({ generation, code: String(errorType) });
           addToast('TikTok could not play this post (' + errorType + '). Try a public full video URL.', 'warning');
         }

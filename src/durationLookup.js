@@ -33,6 +33,16 @@ export function getDurationRetryDelayMs(attemptCount) {
   return RETRY_DELAYS_MS[Math.min(attempt - 1, RETRY_DELAYS_MS.length - 1)];
 }
 
+// A reload loses every in-flight request. Only a bounded failure cooldown
+// survives it. The synced row, not a previous tab's success flag, proves completion.
+export function persistentDurationRetries(outcomes, now = Date.now()) {
+  if (!outcomes || typeof outcomes !== 'object' || Array.isArray(outcomes)) return {};
+  return Object.fromEntries(Object.entries(outcomes).filter(([, outcome]) =>
+    ['error', 'unavailable'].includes(outcome?.status) &&
+    Number(outcome.nextRetryAt) > now && Number(outcome.nextRetryAt) <= now + RETRY_DELAYS_MS.at(-1)
+  ));
+}
+
 export function shouldRetryDurationLookup(outcome, now = Date.now(), force = false) {
   if (force) return true;
   const status = typeof outcome === 'string' ? outcome : outcome?.status;
@@ -55,7 +65,7 @@ export function createDurationLookupOutcome({
   const priorAttempts = Math.max(0, Number(previous?.attempts) || 0);
   const base = { status, at, platform: String(platform || 'external').toLowerCase(), attempts: priorAttempts };
   if (provider) base.provider = String(provider).slice(0, 80);
-  if (status === 'pending' || status === 'found') return base;
+  if (status === 'pending' || status === 'found' || status === 'deferred') return base;
   const attempts = priorAttempts + 1;
   return {
     ...base,

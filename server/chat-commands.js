@@ -70,10 +70,10 @@ export async function persistChatCommand(db, { event, messageId, expiresAt }, de
       if (pending.length >= 30) throw new Error('chat_command_feed_full');
       tx.set(room, { ...settings, chatCommandFeed: [...pending,
         { id, at: now, volumeCommand: command.volumeCommand }], updatedAt: now });
-    } else if (command.type === 'skip' && (playing || queue[0])) {
-      const transition = buildNextTrackTransition(videos, playing || queue[0], order, now);
+    } else if (command.type === 'skip' && playing) {
+      const transition = buildNextTrackTransition(videos, playing, order, now);
       for (const [key, patch] of transition.updatesById) tx.set(db.doc(prefix + 'queue_videos/' + key), patch, { merge: true });
-      activity('track_skipped', playing || queue[0]);
+      activity('track_skipped', playing);
       if (transition.nextOne) activity('play_started', transition.nextOne);
       changed = true;
     } else if (command.type === 'remove') {

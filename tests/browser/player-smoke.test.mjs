@@ -71,7 +71,7 @@ for (const provider of ['tiktok', 'youtube']) test(provider + ' actual dashboard
   assert.ok(/data-test-status="pass"/.test(html), html.match(/<pre id="result">([\s\S]*?)<\/pre>/)?.[1] || html.slice(-3500));
 });
 
-for (const provider of ['tiktok', 'youtube']) for (const scenario of ['ended', 'boundary', 'paused', 'stopped', 'late-duration', 'late-duration-repeat', 'invalid-state', 'near-end', 'buffering', ...(provider==='tiktok'?['partial-position']:['invalid-progress'])]) {
+for (const provider of ['tiktok', 'youtube']) for (const scenario of ['ended', 'boundary', 'paused', 'stopped', 'error-recovery', 'error-ended', 'error-safety', 'late-duration', 'late-duration-repeat', 'invalid-state', 'near-end', 'buffering', ...(provider==='tiktok'?['partial-position']:['invalid-progress'])]) {
   test(provider + ' dashboard completion ' + scenario + ' persists one transition and autoplays next', () => {
     const html = renderInChrome(baseUrl + '/tests/browser/completion-dashboard.html?provider=' + provider + '&scenario=' + scenario);
     assert.ok(/data-test-status="pass"/.test(html), html.match(/<pre id="result">([\s\S]*?)<\/pre>/)?.[1] || html.slice(-3500));
@@ -90,6 +90,11 @@ test('actual dashboard enriches a playing placeholder title through the metadata
 
 test('metadata generation changes during a lookup release pending state and retry the playing request', () => {
   const html = renderInChrome(baseUrl + '/tests/browser/metadata-generation-dashboard.html?provider=youtube');
+  assert.ok(/data-test-status="pass"/.test(html), html.match(/<pre id="result">([\s\S]*?)<\/pre>/)?.[1] || html.slice(-3500));
+});
+
+test('after reload and HTTP 503, the dashboard resumes a deferred probe on foreground without changing playback', () => {
+  const html = renderInChrome(baseUrl + '/tests/browser/metadata-generation-dashboard.html?provider=youtube&resumeProbe=1');
   assert.ok(/data-test-status="pass"/.test(html), html.match(/<pre id="result">([\s\S]*?)<\/pre>/)?.[1] || html.slice(-3500));
 });
 
